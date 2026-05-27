@@ -1,0 +1,27 @@
+# Top-level dependencies for the DSM detection / analysis pipeline.
+# Segmentation-specific dependencies (PyTorch, model training extras)
+# are in segmentation/requirements.txt — install both.
+
+# OCT file I/O
+oct-converter>=0.7
+
+# Numerical / data
+numpy>=1.24
+pandas>=2.0
+scipy>=1.10
+scikit-learn>=1.3
+statsmodels>=0.14
+
+# Imaging
+Pillow>=10.0
+opencv-python>=4.8
+imageio>=2.30
+imageio-ffmpeg>=0.4
+
+# Plotting
+matplotlib>=3.7
+seaborn>=0.12
+
+# Format parsers (pulled in by oct-converter, listed for clarity)
+construct>=2.10
+pydicom>=2.4

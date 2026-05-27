@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.python-version
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Model checkpoints (too large for git; download separately)
+*.pth
+*.ckpt
+checkpoints/
+weights/
+
+# Run outputs
+outputs/
+logs/
+runs/
+wandb/
+results/
+file_list_cache.txt
+
+# Local data
+data/
+extracted/
+*.fda
