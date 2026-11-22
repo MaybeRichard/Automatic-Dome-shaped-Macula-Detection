@@ -1,10 +1,7 @@
-# DSM检测 V5 — 切线法 (Tangent Line Method)
-# 基于V4，修复两个问题：
-#   1. 去掉high_variance (std>70) 过滤 — 该指标过滤的是眼球自然弯曲度而非分割质量
-#      分割质量改用jump指标（max_jump, n_large, spike）判断
-#   2. 修复no_valley误判 — 在detrended曲线上重新定位apex
-#      V4的bug：apex在原始（倾斜）曲线上找，倾斜导致apex位于搜索区域边缘，
-#      使得一侧几乎没有descent。V5先detrend再找apex，得到正确的dome中心位置
+# DSM检测 V6 — 切线法与物理坐标中的正交高度
+# 保留 V5 的确定性选点与质量控制规则，使用横向和轴向采样间距计算物理高度。
+# 眼级 DSM 规则为：任一可分析经线的高度达到 50 µm 即判定阳性。
+# SI 定义为最大高度所在经线的高度除以同一经线的 projected base width。
 
 import argparse
 import json
@@ -19,6 +16,35 @@ SCAN_ANGLES = {i: i * 15 for i in range(12)}
 
 
 # ─── 核心算法 ────────────────────────────────────────────────────────────
+
+def physical_perpendicular_geometry(apex_px, left_px, right_px,
+                                    x_res_um, z_res_um):
+    """Return signed physical height and orthogonal projection foot."""
+    spacing = np.asarray([x_res_um, z_res_um], dtype=float)
+    if not np.all(np.isfinite(spacing)) or np.any(spacing <= 0):
+        raise ValueError("Pixel sampling intervals must be finite and positive.")
+    points = np.asarray([apex_px, left_px, right_px], dtype=float)
+    if points.shape != (3, 2) or not np.all(np.isfinite(points)):
+        raise ValueError("Apex and baseline endpoints must be finite 2D points.")
+    apex, left, right = points * spacing
+    direction = right - left
+    length_sq = float(np.dot(direction, direction))
+    if length_sq == 0:
+        raise ValueError("Baseline endpoints must be distinct.")
+    if direction[0] <= 0:
+        raise ValueError("Baseline endpoints must be ordered left to right.")
+    t = float(np.dot(apex - left, direction) / length_sq)
+    foot_um = left + t * direction
+    height_um = (
+        direction[0] * (left[1] - apex[1])
+        - direction[1] * (left[0] - apex[0])
+    ) / np.sqrt(length_sq)
+    foot_px = foot_um / spacing
+    return {
+        'height_um': float(height_um),
+        'foot_x_px': float(foot_px[0]),
+        'foot_y_px': float(foot_px[1]),
+    }
 
 def find_crossings(curve, y_level):
     """找曲线与水平线 y=y_level 的所有交点位置（亚像素精度）"""
@@ -39,22 +65,21 @@ def find_crossings(curve, y_level):
 def tangent_line_dsm(bm_px, z_res_um=2.609, x_res_um=8.789,
                      center_range_um=750, min_gap_px=20, threshold_um=50.0):
     """
-    切线法DSM检测 V5：单条scan
-
-    改进点（vs V4）：
-    - 去掉high_variance过滤，改用jump指标判断分割质量
-    - 在detrended曲线上定位apex，避免倾斜曲线apex偏到搜索区域边缘
+    V6 single-scan DSM analysis with physical-coordinate perpendicular height.
     """
     n = len(bm_px)
     bm = np.array(bm_px, dtype=float)
     valid = np.isfinite(bm) & (bm > 0)
 
     result = {
-        'height_um': 0, 'height_px': 0,
+        'height_um': 0, 'height_px': 0, 'height_um_v5': 0,
+        'foot_x_px': None, 'foot_y_px': None,
         'apex_idx': None, 'apex_y': None,
         'base_left_idx': None, 'base_right_idx': None,
         'base_left_y': None, 'base_right_y': None,
         'baseline_y': None,
+        'max_within_dome_jump_px': None,
+        'fails_within_dome_jump20': False,
         'positive': False, 'gradable': True,
         'skip_reason': None,
     }
@@ -285,7 +310,7 @@ def tangent_line_dsm(bm_px, z_res_um=2.609, x_res_um=8.789,
         result['skip_reason'] = 'base_at_edge'
         return result
 
-    # Calculate perpendicular distance
+    # Keep the V5 pixel-space distance for comparison, then calibrate both axes.
     lx, ly = best_left, best_left_y
     rx, ry = best_right, best_right_y
     dx, dy = rx - lx, ry - ly
@@ -298,7 +323,11 @@ def tangent_line_dsm(bm_px, z_res_um=2.609, x_res_um=8.789,
     foot_y = ly + t * dy
     sign = 1.0 if apex_y < foot_y else -1.0
     h_px = h_px * sign
-    height_um = h_px * z_res_um
+    height_um_v5 = h_px * z_res_um
+    physical = physical_perpendicular_geometry(
+        (apex_idx, apex_y), (lx, ly), (rx, ry), x_res_um, z_res_um,
+    )
+    height_um = physical['height_um']
 
     t_apex = (apex_idx - lx) / (rx - lx) if (rx - lx) != 0 else 0
     baseline_y_at_apex = ly + t_apex * (ry - ly)
@@ -308,6 +337,14 @@ def tangent_line_dsm(bm_px, z_res_um=2.609, x_res_um=8.789,
     # 这与临床医生用水平卡尺测量的宽度一致，也用于后续2D footprint面积计算
     projected_width_px = abs(int(best_right) - int(best_left))
     projected_width_um = projected_width_px * x_res_um
+
+    within_dome = bm[best_left:best_right + 1]
+    within_valid = np.isfinite(within_dome) & (within_dome > 0)
+    adjacent_valid = within_valid[:-1] & within_valid[1:]
+    within_jumps = np.abs(np.diff(within_dome))[adjacent_valid]
+    max_within_dome_jump = (
+        float(np.max(within_jumps)) if len(within_jumps) else 0.0
+    )
 
     # 横截面积：BM曲线与baseline之间的面积（仅dome凸出部分）
     baseline_slope = (ry - ly) / (rx - lx) if (rx - lx) != 0 else 0
@@ -323,6 +360,9 @@ def tangent_line_dsm(bm_px, z_res_um=2.609, x_res_um=8.789,
     result.update({
         'height_um': float(height_um),
         'height_px': float(h_px),
+        'height_um_v5': float(height_um_v5),
+        'foot_x_px': physical['foot_x_px'],
+        'foot_y_px': physical['foot_y_px'],
         'apex_idx': int(apex_idx),
         'apex_y': float(apex_y),
         'base_left_idx': int(best_left),
@@ -330,6 +370,8 @@ def tangent_line_dsm(bm_px, z_res_um=2.609, x_res_um=8.789,
         'base_left_y': float(best_left_y),
         'base_right_y': float(best_right_y),
         'baseline_y': float(baseline_y_at_apex),
+        'max_within_dome_jump_px': max_within_dome_jump,
+        'fails_within_dome_jump20': max_within_dome_jump > 20,
         'base_width_um': float(projected_width_um),
         'cross_section_area_um2': float(area_um2),
         'positive': height_um >= threshold_um,
@@ -346,6 +388,7 @@ def analyze_patient(patient_dir, seg_subdir='segmentation_unet', threshold_um=50
 
     # 读取metadata
     z_res, x_res = 2.609, 8.789
+    spacing_source = {'x': 'default', 'z': 'default'}
     meta_path = patient_dir / 'metadata.json'
     if meta_path.exists():
         with open(meta_path) as f:
@@ -353,6 +396,8 @@ def analyze_patient(patient_dir, seg_subdir='segmentation_unet', threshold_um=50
         if 'param_scan_04' in meta:
             p2 = meta['param_scan_04']
             z_res = p2.get('z_resolution_um', z_res) or z_res
+            if p2.get('z_resolution_um'):
+                spacing_source['z'] = 'metadata.param_scan_04.z_resolution_um'
             x_dim = p2.get('x_dimension_mm', 0)
             if x_dim and x_dim > 0:
                 for i in range(12):
@@ -362,6 +407,9 @@ def analyze_patient(patient_dir, seg_subdir='segmentation_unet', threshold_um=50
                             d = json.load(f2)
                         if 'BM' in d:
                             x_res = (x_dim * 1000.0) / len(d['BM'])
+                            spacing_source['x'] = (
+                                'metadata.param_scan_04.x_dimension_mm / BM columns'
+                            )
                             break
 
     scan_results = []
@@ -385,6 +433,10 @@ def analyze_patient(patient_dir, seg_subdir='segmentation_unet', threshold_um=50
     # 眼级汇总
     gradable = [s for s in scan_results if s.get('gradable', False)]
     positive = [s for s in gradable if s.get('positive', False)]
+    positive_qc20 = [
+        s for s in positive
+        if not s.get('fails_within_dome_jump20', False)
+    ]
     heights = [s['height_um'] for s in gradable if s['height_um'] > 0]
 
     max_h = max(heights) if heights else 0
@@ -395,12 +447,13 @@ def analyze_patient(patient_dir, seg_subdir='segmentation_unet', threshold_um=50
                 max_idx = s['scan_idx']
                 break
 
-    # [V5 Fix2] 至少需要3条可分析scan，否则数据不足不作判断
-    is_dsm = len(positive) > 0 and len(gradable) >= 3
+    # Any gradable meridian reaching the 50-µm threshold makes the eye DSM-positive.
+    is_dsm = len(positive) > 0
 
     # === 眼级形态学特征（仅DSM阳性时计算） ===
     max_width = 0
     max_width_scan = None
+    width_at_max_height = 0
     dsm_orientation = 'none'
     steepness_index = 0
     footprint_area_um2 = 0
@@ -413,29 +466,43 @@ def analyze_patient(patient_dir, seg_subdir='segmentation_unet', threshold_um=50
                 max_width = w
                 max_width_scan = s['scan_idx']
 
-        # --- DSM Orientation Classification ---
-        # 按照Caillaux分型标准（参考Ohno-Matsui et al. 2024）：
-        #   垂直切面区域（0°±15°）：scan 0(0°), scan 11(165°≈-15°)
-        #     检测到dome → 山脊水平走向 → Horizontal
-        #   水平切面区域（90°±15°）：scan 5(75°), scan 6(90°), scan 7(105°)
-        #     检测到dome → 山脊垂直走向 → Vertical
-        vertical_scans = [0, 11]   # 0°, 165°(≈垂直)
-        horizontal_scans = [5, 6, 7]  # 75°, 90°, 105°(≈水平)
-        vert_pos = any(s.get('positive') for s in scan_results if s['scan_idx'] in vertical_scans)
-        horiz_pos = any(s.get('positive') for s in scan_results if s['scan_idx'] in horizontal_scans)
-        if vert_pos and horiz_pos:
+        if max_idx is not None:
+            max_height_scan = next(
+                (s for s in scan_results if s.get('scan_idx') == max_idx),
+                None,
+            )
+            if max_height_scan is not None:
+                width_at_max_height = max_height_scan.get('base_width_um', 0)
+
+        # --- DSM Orientation Classification (Caillaux 2013) ---
+        # 0°/15°/165° are near-horizontal B-scans; 75°/90°/105° are
+        # near-vertical B-scans. A dome on a vertical B-scan has a
+        # horizontal ridge and is therefore classified as horizontal DSM.
+        horizontal_bscans = [0, 1, 11]
+        vertical_bscans = [5, 6, 7]
+        h_bscan_pos = any(
+            s.get('positive')
+            for s in scan_results
+            if s['scan_idx'] in horizontal_bscans
+        )
+        v_bscan_pos = any(
+            s.get('positive')
+            for s in scan_results
+            if s['scan_idx'] in vertical_bscans
+        )
+        if h_bscan_pos and v_bscan_pos:
             dsm_orientation = 'bidirectional'
-        elif vert_pos:
+        elif v_bscan_pos:
             dsm_orientation = 'horizontal'
-        elif horiz_pos:
+        elif h_bscan_pos:
             dsm_orientation = 'vertical'
         else:
-            # 仅在斜向 meridian (15°/30°/45°/60°/120°/135°/150°) 检出 → 山脊沿对角线
+            # 仅在其余斜向 meridian 检出 → 山脊沿对角线
             dsm_orientation = 'oblique'
 
         # --- Steepness Index ---
-        if max_width > 0:
-            steepness_index = max_h / max_width
+        if width_at_max_height > 0:
+            steepness_index = max_h / width_at_max_height
 
         # --- 2D Projected Footprint Area (24-point polar method) ---
         # 每条scan提供2个极坐标点：左侧base和右侧base到fovea中心的水平距离
@@ -489,17 +556,34 @@ def analyze_patient(patient_dir, seg_subdir='segmentation_unet', threshold_um=50
         'max_height_um': max_h,
         'max_scan_idx': max_idx,
         'n_positive': len(positive),
+        'is_dsm_qc20': len(positive_qc20) > 0,
+        'n_positive_qc20': len(positive_qc20),
+        'max_height_um_qc20': max(
+            [s['height_um'] for s in positive_qc20], default=0,
+        ),
         'n_gradable': len(gradable),
         'max_base_width_um': float(max_width),
         'max_width_scan_idx': max_width_scan,
+        'width_at_max_height_um': float(width_at_max_height),
+        'si_width_scan_idx': max_idx,
         'dsm_orientation': dsm_orientation,
         'steepness_index': float(steepness_index),
         'footprint_area_um2': float(footprint_area_um2),
     }
 
     return {
+        'algorithm_version': 'V6',
         'patient_dir': str(patient_dir),
-        'params': {'z_res_um': z_res, 'x_res_um': x_res, 'threshold_um': threshold_um},
+        'params': {
+            'z_res_um': z_res,
+            'x_res_um': x_res,
+            'threshold_um': threshold_um,
+            'spacing_source': spacing_source,
+            'seg_subdir': seg_subdir,
+            'height_definition': 'physical perpendicular distance to tangent baseline',
+            'si_definition': 'maximum height divided by projected width on the maximum-height meridian',
+            'eye_level_rule': 'any gradable meridian reaching threshold',
+        },
         'scan_results': scan_results,
         'eye_level': eye,
     }
@@ -521,6 +605,20 @@ def visualize_patient(results, patient_dir, output_dir):
     eye = results['eye_level']
     scans = results['scan_results']
     seg_subdir = 'segmentation_unet'
+    x_res = float(results.get('params', {}).get('x_res_um', 8.789))
+    z_res = float(results.get('params', {}).get('z_res_um', 2.609))
+
+    def _physical_point(x_px, y_px):
+        return float(x_px) * x_res, float(y_px) * z_res
+
+    def _show_scan(ax, img):
+        height_px, width_px = img.shape[:2]
+        ax.imshow(
+            img,
+            cmap='gray',
+            extent=[0, width_px * x_res, height_px * z_res, 0],
+            aspect='equal',
+        )
 
     # === Summary report ===
     fig = plt.figure(figsize=(18, 13))
@@ -532,23 +630,26 @@ def visualize_patient(results, patient_dir, output_dir):
         scan_path = patient_dir / 'oct_scans' / f'scan_{sr["scan_idx"]:03d}.png'
         if scan_path.exists():
             img = np.array(Image.open(scan_path))
-            ax.imshow(img, cmap='gray', aspect='auto')
+            _show_scan(ax, img)
 
             cp = patient_dir / seg_subdir / f'scan_{sr["scan_idx"]:03d}_contours.json'
+            bm = np.array([], dtype=float)
             if cp.exists():
                 with open(cp) as f:
                     contours = json.load(f)
                 bm = np.array(contours.get('BM', []))
                 v = bm > 0
-                ax.plot(np.arange(len(bm))[v], bm[v], 'w-', lw=0.6, alpha=0.6)
+                ax.plot(np.arange(len(bm))[v] * x_res, bm[v] * z_res,
+                        'w-', lw=0.6, alpha=0.6)
 
             if sr.get('apex_idx') is not None and sr.get('apex_y') is not None and sr.get('baseline_y') is not None:
-                ax.plot(sr['apex_idx'], sr['apex_y'], 'ro', ms=3, zorder=10)
+                apex_x_um, apex_y_um = _physical_point(sr['apex_idx'], sr['apex_y'])
+                ax.plot(apex_x_um, apex_y_um, 'ro', ms=3, zorder=10)
                 _bli = sr.get('base_left_idx', 0)
-                _bri = sr.get('base_right_idx', (len(bm) if bm is not None else 1024) - 1)
+                _bri = sr.get('base_right_idx', (len(bm) if len(bm) else 1024) - 1)
                 _bly = sr.get('base_left_y', sr['baseline_y'])
                 _bry = sr.get('base_right_y', sr['baseline_y'])
-                imgw = len(bm) if bm is not None else 1024
+                imgw = len(bm) if len(bm) else (img.shape[1] if scan_path.exists() else 1024)
                 _dx = _bri - _bli
                 _dy = _bry - _bly
                 if _dx != 0:
@@ -557,16 +658,15 @@ def visualize_patient(results, patient_dir, output_dir):
                     y_at_end = _bly + (imgw - 1 - _bli) * slope
                 else:
                     y_at_0 = _bly; y_at_end = _bry
-                ax.plot([0, imgw-1], [y_at_0, y_at_end], 'c-', lw=0.8, alpha=0.5)
-                _ll2 = _dx**2 + _dy**2
-                if _ll2 > 0:
-                    _t = ((sr['apex_idx']-_bli)*_dx + (sr['apex_y']-_bly)*_dy) / _ll2
-                    _fx, _fy = _bli + _t*_dx, _bly + _t*_dy
-                else:
-                    _fx, _fy = sr['apex_idx'], sr['baseline_y']
-                ax.plot([sr['apex_idx'], _fx], [sr['apex_y'], _fy], 'r-', lw=1)
-                ax.plot(_bli, _bly, 'c^', ms=2)
-                ax.plot(_bri, _bry, 'c^', ms=2)
+                ax.plot([0, (imgw - 1) * x_res], [y_at_0 * z_res, y_at_end * z_res],
+                        'c-', lw=0.8, alpha=0.5)
+                foot_x = sr.get('foot_x_px')
+                foot_y = sr.get('foot_y_px')
+                if foot_x is not None and foot_y is not None:
+                    foot_x_um, foot_y_um = _physical_point(foot_x, foot_y)
+                    ax.plot([apex_x_um, foot_x_um], [apex_y_um, foot_y_um], 'r-', lw=1)
+                ax.plot(*_physical_point(_bli, _bly), 'c^', ms=2)
+                ax.plot(*_physical_point(_bri, _bry), 'c^', ms=2)
 
         h = sr.get('height_um', 0)
         color = 'red' if sr.get('positive') else ('orange' if h >= 40 else 'white')
@@ -593,7 +693,7 @@ def visualize_patient(results, patient_dir, output_dir):
     status = 'DSM POSITIVE' if eye['is_dsm'] else 'NEGATIVE'
     status_color = 'red' if eye['is_dsm'] else 'green'
     fig.suptitle(
-        f'DSM Detection V5 (Tangent Method): {status}\n'
+        f'DSM Detection V6 (Tangent Method): {status}\n'
         f'Max Height: {eye["max_height_um"]:.1f}um (Scan {eye["max_scan_idx"]}) | '
         f'Positive Scans: {eye["n_positive"]}/{eye["n_gradable"]}',
         fontsize=13, fontweight='bold', color=status_color, y=0.99)
@@ -608,23 +708,26 @@ def visualize_patient(results, patient_dir, output_dir):
         scan_path = patient_dir / 'oct_scans' / f'scan_{si:03d}.png'
         if scan_path.exists():
             img = np.array(Image.open(scan_path))
-            ax.imshow(img, cmap='gray', aspect='auto')
+            _show_scan(ax, img)
 
         cp = patient_dir / seg_subdir / f'scan_{si:03d}_contours.json'
+        bm = np.array([], dtype=float)
         if cp.exists():
             with open(cp) as f:
                 contours = json.load(f)
             bm = np.array(contours.get('BM', []))
             v = bm > 0
-            ax.plot(np.arange(len(bm))[v], bm[v], 'w-', lw=1.0, label='RPE outer border')
+            ax.plot(np.arange(len(bm))[v] * x_res, bm[v] * z_res,
+                    'w-', lw=1.0, label='RPE outer border')
 
         if sr.get('apex_idx') is not None and sr.get('apex_y') is not None and sr.get('baseline_y') is not None:
-            ax.plot(sr['apex_idx'], sr['apex_y'], 'ro', ms=6, zorder=10, label='Apex')
+            apex_x_um, apex_y_um = _physical_point(sr['apex_idx'], sr['apex_y'])
+            ax.plot(apex_x_um, apex_y_um, 'ro', ms=6, zorder=10, label='Apex')
             _bli = sr.get('base_left_idx', 0)
-            _bri = sr.get('base_right_idx', (len(bm) if bm is not None else 1024) - 1)
+            _bri = sr.get('base_right_idx', (len(bm) if len(bm) else 1024) - 1)
             _bly = sr.get('base_left_y', sr['baseline_y'])
             _bry = sr.get('base_right_y', sr['baseline_y'])
-            imgw = len(bm) if bm is not None else 1024
+            imgw = len(bm) if len(bm) else (img.shape[1] if scan_path.exists() else 1024)
             _dx = _bri - _bli
             _dy = _bry - _bly
             if _dx != 0:
@@ -633,16 +736,16 @@ def visualize_patient(results, patient_dir, output_dir):
                 y_at_end = _bly + (imgw - 1 - _bli) * slope
             else:
                 y_at_0 = _bly; y_at_end = _bry
-            ax.plot([0, imgw-1], [y_at_0, y_at_end], 'c--', lw=1.2, label='Baseline')
-            _ll2 = _dx**2 + _dy**2
-            if _ll2 > 0:
-                _t = ((sr['apex_idx']-_bli)*_dx + (sr['apex_y']-_bly)*_dy) / _ll2
-                _fx, _fy = _bli + _t*_dx, _bly + _t*_dy
-            else:
-                _fx, _fy = sr['apex_idx'], sr['baseline_y']
-            ax.plot([sr['apex_idx'], _fx], [sr['apex_y'], _fy], 'r-', lw=1.5, zorder=9)
-            ax.plot(_bli, _bly, 'c^', ms=6, label='Base')
-            ax.plot(_bri, _bry, 'c^', ms=6)
+            ax.plot([0, (imgw - 1) * x_res], [y_at_0 * z_res, y_at_end * z_res],
+                    'c--', lw=1.2, label='Baseline')
+            foot_x = sr.get('foot_x_px')
+            foot_y = sr.get('foot_y_px')
+            if foot_x is not None and foot_y is not None:
+                foot_x_um, foot_y_um = _physical_point(foot_x, foot_y)
+                ax.plot([apex_x_um, foot_x_um], [apex_y_um, foot_y_um],
+                        'r-', lw=1.5, zorder=9, label='Height')
+            ax.plot(*_physical_point(_bli, _bly), 'c^', ms=6, label='Base')
+            ax.plot(*_physical_point(_bri, _bry), 'c^', ms=6)
 
         h = sr.get('height_um', 0)
         status = 'POSITIVE' if sr.get('positive') else 'NEGATIVE'
@@ -666,27 +769,27 @@ def visualize_patient(results, patient_dir, output_dir):
         if isinstance(obj, np.ndarray): return obj.tolist()
         if isinstance(obj, np.bool_): return bool(obj)
         return obj
-    with open(output_dir / 'dsm_results_v5.json', 'w') as f:
+    with open(output_dir / 'dsm_results_v6.json', 'w') as f:
         json.dump(to_serializable(results), f, indent=2)
 
 
 # ─── CLI ──────────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description='DSM Detection V5 (Tangent Line Method)')
+    parser = argparse.ArgumentParser(description='DSM Detection V6 (Tangent Line Method)')
     parser.add_argument('--input', '-i', required=True, help='Patient directory')
     parser.add_argument('--seg-subdir', type=str, default='segmentation_unet')
     parser.add_argument('--threshold', type=float, default=50.0)
     parser.add_argument('--save-vis', action='store_true')
     parser.add_argument('--output-dir', type=str, default=None,
-                        help='Output directory (default: {input}/dsm_analysis_v5)')
+                        help='Output directory (default: {input}/dsm_analysis_v6)')
     args = parser.parse_args()
 
     patient_dir = Path(args.input)
     results = analyze_patient(str(patient_dir), args.seg_subdir, args.threshold)
     eye = results['eye_level']
 
-    out = Path(args.output_dir) if args.output_dir else patient_dir / 'dsm_analysis_v5'
+    out = Path(args.output_dir) if args.output_dir else patient_dir / 'dsm_analysis_v6'
     out.mkdir(parents=True, exist_ok=True)
 
     def to_ser(obj):
@@ -697,14 +800,14 @@ def main():
         if isinstance(obj, np.ndarray): return obj.tolist()
         if isinstance(obj, np.bool_): return bool(obj)
         return obj
-    with open(out / 'dsm_results_v5.json', 'w') as f:
+    with open(out / 'dsm_results_v6.json', 'w') as f:
         json.dump(to_ser(results), f, indent=2)
 
     if args.save_vis:
         visualize_patient(results, patient_dir, out)
 
     print(f"\n{'='*60}")
-    print(f"DSM Detection V5 (Tangent Method)")
+    print(f"DSM Detection V6 (Tangent Method)")
     print(f"{'='*60}")
     print(f"Patient: {patient_dir.name}")
     print(f"Status: {'DSM POSITIVE' if eye['is_dsm'] else 'NEGATIVE'}")
@@ -726,8 +829,8 @@ if __name__ == '__main__':
 
 '''
 # Single patient
-python scripts/dsm_detection_v5.py --input data/extracted/matched_file_new/XXX --save-vis
+python pipeline/dsm_detection.py --input data/extracted/matched_file_new/XXX --save-vis
 
 # With custom threshold
-python scripts/dsm_detection_v5.py --input data/extracted/matched_file_new/XXX --threshold 30 --save-vis
+python pipeline/dsm_detection.py --input data/extracted/matched_file_new/XXX --threshold 30 --save-vis
 '''

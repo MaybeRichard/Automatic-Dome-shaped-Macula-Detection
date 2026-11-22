@@ -1,27 +1,38 @@
-# V5批量DSM检测：对全量患者目录运行dsm_detection_v5并汇总结果到CSV
-# 输出：data/results/dsm_detection_v5_all.csv
+# Batch DSM detection using the deterministic geometric pipeline.
 
 import csv
-import os
-import sys
+import argparse
 from pathlib import Path
 from tqdm import tqdm
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(PROJECT_ROOT, 'scripts'))
-from dsm_detection_v5 import analyze_patient
-
-DATA_DIR = Path(PROJECT_ROOT) / 'data' / 'extracted' / 'matched_file_new'
-OUT_CSV = Path(PROJECT_ROOT) / 'data' / 'results' / 'dsm_detection_v5_all.csv'
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dsm_detection import analyze_patient
 
 
 def main():
-    patients = sorted([d for d in DATA_DIR.iterdir()
-                       if d.is_dir() and (d / 'segmentation_unet').exists()])
+    parser = argparse.ArgumentParser(description='Batch DSM detection for extracted eye directories')
+    parser.add_argument('--input', '-i', required=True,
+                        help='Directory containing one subdirectory per eye')
+    parser.add_argument('--output', '-o', default='dsm_detection_results.csv',
+                        help='Output CSV path')
+    parser.add_argument('--seg-subdir', default='segmentation_unet',
+                        help='Subdirectory containing scan_*_contours.json files')
+    parser.add_argument('--threshold', type=float, default=50.0,
+                        help='Eye-level height threshold in micrometers')
+    args = parser.parse_args()
+
+    data_dir = Path(args.input).expanduser().resolve()
+    out_csv = Path(args.output).expanduser().resolve()
+    if not data_dir.is_dir():
+        parser.error(f'Input directory does not exist: {data_dir}')
+
+    patients = sorted([d for d in data_dir.iterdir()
+                       if d.is_dir() and (d / args.seg_subdir).exists()])
     print(f"共 {len(patients)} 例待检测")
 
     rows = []
-    for pdir in tqdm(patients, desc="V5 Detection"):
+    for pdir in tqdm(patients, desc="V6 Detection"):
         name = pdir.name
         # 解析patient_id和eye
         parts = name.split('_')
@@ -29,7 +40,7 @@ def main():
         eye = 'OD' if '_OD_' in name else ('OS' if '_OS_' in name else 'unknown')
 
         try:
-            results = analyze_patient(str(pdir), 'segmentation_unet', 50.0)
+            results = analyze_patient(str(pdir), args.seg_subdir, args.threshold)
             eye_r = results['eye_level']
 
             # 从max_height对应的scan取截面积
@@ -69,15 +80,15 @@ def main():
               'n_positive', 'n_gradable', 'max_scan_idx',
               'max_base_width_um', 'dsm_orientation', 'steepness_index',
               'footprint_area_um2', 'max_cross_section_area_um2']
-    OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUT_CSV, 'w', newline='') as f:
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_csv, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
         w.writerows(rows)
 
     n_pos = sum(1 for r in rows if r['is_dsm'])
     print(f"\n完成: {len(rows)} 眼, {n_pos} DSM阳性 ({n_pos/len(rows)*100:.1f}%)")
-    print(f"保存: {OUT_CSV}")
+    print(f"保存: {out_csv}")
 
 
 if __name__ == '__main__':
@@ -85,6 +96,7 @@ if __name__ == '__main__':
 
 
 '''
-# V5全量检测
-python scripts/dsm_batch_detection_v5.py
+# Batch detection
+python pipeline/dsm_batch_detection.py --input /path/to/extracted_eyes \
+    --output dsm_detection_results.csv
 '''
